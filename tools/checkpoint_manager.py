@@ -144,7 +144,11 @@ DEFAULT_EXCLUDES = [
 _GIT_TIMEOUT: int = max(10, min(60, env_int("HERMES_CHECKPOINT_TIMEOUT", 30)))
 
 # Max files to snapshot — skip huge directories to avoid slowdowns.
-_MAX_FILES = 50_000
+# The gate is intentionally generous (200k) — real protection comes from
+# _GIT_TIMEOUT and DEFAULT_EXCLUDES (which skip .git, node_modules, .venv).
+# The pre-v1 limit (50k) rejected normal projects with large reference-data
+# directories that git handles fine.
+_MAX_FILES = 200_000
 
 # Valid git commit hash pattern: 4–40 hex chars (short or full SHA-1/SHA-256).
 _COMMIT_HASH_RE = re.compile(r'^[0-9a-fA-F]{4,64}$')
@@ -468,8 +472,13 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
 
     info_dir = store / "info"
     info_dir.mkdir(exist_ok=True)
+    # Build exclude list: DEFAULT_EXCLUDES + per-project extras.
+    # Use dict to preserve insertion order.
+    excludes = dict.fromkeys(DEFAULT_EXCLUDES)
+    for d in _EXTRA_EXCLUDE_DIRS:
+        excludes[f"{d}/"] = None  # append dir-level exclude patterns
     (info_dir / "exclude").write_text(
-        "\n".join(DEFAULT_EXCLUDES) + "\n", encoding="utf-8"
+        "\n".join(excludes) + "\n", encoding="utf-8"
     )
 
     logger.debug("Initialised checkpoint store at %s", store)
@@ -538,12 +547,36 @@ def _list_projects(store: Path) -> List[Dict]:
     return out
 
 
+# Directories to skip during file counting (mirrors DEFAULT_EXCLUDES patterns
+# that end with '/').  Only directory-level patterns matter here because
+# os.walk enters every subdirectory; pruning high-cardinality dirs like
+# .git/objects, node_modules, and .venv is what moves the needle on _MAX_FILES.
+
+# Per-project extra exclusions via HERMES_CHECKPOINT_EXCLUDE_DIRS env var
+# (comma-separated directory names, e.g. "参考文本,数据库,output").
+_EXTRA_EXCLUDE_DIRS: Set[str] = {
+    d.strip() for d in os.environ.get("HERMES_CHECKPOINT_EXCLUDE_DIRS", "").split(",") if d.strip()
+}
+
+_SKIP_DIR_NAMES: Set[str] = (
+    {p.rstrip("/") for p in DEFAULT_EXCLUDES if p.endswith("/")}
+    | _EXTRA_EXCLUDE_DIRS
+)
+
+
 def _dir_file_count(path: str) -> int:
-    """Quick file count estimate (stops early if over _MAX_FILES)."""
+    """Quick file count estimate (stops early if over _MAX_FILES).
+
+    Mirrors the directory-level DEFAULT_EXCLUDES patterns so the 50k guard
+    does not reject real-world projects whose .git / node_modules / .venv
+    directories blow past the limit.
+    """
     count = 0
     try:
-        for _ in Path(path).rglob("*"):
-            count += 1
+        for root, dirs, _files in os.walk(path):
+            # Prune excluded directories in-place so os.walk never descends.
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIR_NAMES]
+            count += len(_files)
             if count > _MAX_FILES:
                 return count
     except (PermissionError, OSError):
@@ -602,9 +635,14 @@ class CheckpointManager:
     """Manages automatic filesystem checkpoints.
 
     Designed to be owned by AIAgent.  Call ``new_turn()`` at the start of
-    each conversation turn and ``ensure_checkpoint(dir, reason)`` before
-    any file-mutating tool call.  The manager deduplicates so at most one
-    snapshot is taken per directory per turn.
+    each conversation turn and ``ensure_checkpoint(dir, reason, file_path)``
+    before any file-mutating tool call.  When ``file_path`` is provided,
+    only that file is snapshotted (instead of ``git add -A`` on the whole
+    directory).  For destructive terminal commands (no known file path),
+    omit ``file_path`` to fall back to a full-directory snapshot.
+
+    Deduplication is per-file: each file is snapshotted at most once per
+    turn, keeping checkpoints fast for large projects.
 
     Parameters
     ----------
@@ -631,7 +669,7 @@ class CheckpointManager:
         self.max_snapshots = max(1, int(max_snapshots))
         self.max_total_size_mb = max(0, int(max_total_size_mb))
         self.max_file_size_mb = max(0, int(max_file_size_mb))
-        self._checkpointed_dirs: Set[str] = set()
+        self._checkpointed_files: Set[str] = set()  # per-turn file-level dedup
         self._git_available: Optional[bool] = None  # lazy probe
 
     # ------------------------------------------------------------------
@@ -640,14 +678,22 @@ class CheckpointManager:
 
     def new_turn(self) -> None:
         """Reset per-turn dedup.  Call at the start of each agent iteration."""
-        self._checkpointed_dirs.clear()
+        self._checkpointed_files.clear()
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def ensure_checkpoint(self, working_dir: str, reason: str = "auto") -> bool:
-        """Take a checkpoint if enabled and not already done this turn.
+    def ensure_checkpoint(self, working_dir: str, reason: str = "auto",
+                           file_path: Optional[str] = None) -> bool:
+        """Take a checkpoint if enabled and the file hasn't been snapshotted this turn.
+
+        When ``file_path`` is provided, only that single file is added to the
+        snapshot (``git add <file>``).  When omitted (destructive terminal
+        commands, pre-rollback snapshots), falls back to ``git add -A``.
+
+        Deduplication key: ``file_path`` if provided, otherwise ``working_dir``.
+        Each file is snapshotted at most once per turn.
 
         Returns True if a checkpoint was taken, False otherwise.
         Never raises — all errors are silently logged.
@@ -669,13 +715,15 @@ class CheckpointManager:
             logger.debug("Checkpoint skipped: directory too broad (%s)", abs_dir)
             return False
 
-        if abs_dir in self._checkpointed_dirs:
+        # Per-file dedup: each file snapshotted at most once per turn.
+        # For full-directory snapshots (no file_path), use abs_dir as key.
+        dedup_key = file_path if file_path else abs_dir
+        if dedup_key in self._checkpointed_files:
             return False
-
-        self._checkpointed_dirs.add(abs_dir)
+        self._checkpointed_files.add(dedup_key)
 
         try:
-            return self._take(abs_dir, reason)
+            return self._take(abs_dir, reason, file_paths=[file_path] if file_path else None)
         except Exception as e:
             logger.debug("Checkpoint failed (non-fatal): %s", e)
             return False
@@ -863,8 +911,15 @@ class CheckpointManager:
     # Internal
     # ------------------------------------------------------------------
 
-    def _take(self, working_dir: str, reason: str) -> bool:
-        """Take a snapshot.  Returns True on success."""
+    def _take(self, working_dir: str, reason: str,
+              file_paths: Optional[List[str]] = None) -> bool:
+        """Take a snapshot.  Returns True on success.
+
+        When ``file_paths`` is provided, only those files are staged
+        (``git add -- <file> ...``).  Otherwise falls back to ``git add -A``
+        for full-directory snapshots (destructive terminal commands,
+        pre-rollback snapshots).
+        """
         store = _store_path(CHECKPOINT_BASE)
 
         err = _init_store(store, working_dir)
@@ -874,8 +929,9 @@ class CheckpointManager:
 
         _touch_project(store, working_dir)
 
-        # Quick size guard — don't try to snapshot enormous directories
-        if _dir_file_count(working_dir) > _MAX_FILES:
+        # Quick size guard — only for full-directory snapshots.
+        # File-level snapshots skip this check since they touch a single file.
+        if file_paths is None and _dir_file_count(working_dir) > _MAX_FILES:
             logger.debug("Checkpoint skipped: >%d files in %s", _MAX_FILES, working_dir)
             return False
 
@@ -883,11 +939,8 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
         ref = _ref_name(dir_hash)
 
-        # Seed the per-project index from the last checkpoint, if any, so the
-        # diff/commit machinery sees only changes since then.  On first call,
-        # clear the index so ``git add -A`` produces a clean tree.
+        # Seed the per-project index from the last checkpoint, if any.
         if index_file.exists():
-            # Reset index to current ref tip to avoid accumulating stale paths.
             ok_ref, ref_commit, _ = _run_git(
                 ["rev-parse", "--verify", ref + "^{commit}"],
                 store, working_dir,
@@ -906,17 +959,35 @@ class CheckpointManager:
                 except OSError:
                     pass
         else:
-            # First snapshot for this project.
             index_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Stage with per-project index.  Include a per-stage file-size filter
-        # via ``core.bigFileThreshold`` is not what we want — instead, we
-        # rely on the exclude file for broad patterns and post-stage prune
-        # any path whose size exceeds max_file_size_mb.
-        ok, _, err = _run_git(
-            ["add", "-A"], store, working_dir,
-            timeout=_GIT_TIMEOUT * 2, index_file=index_file,
-        )
+        # Stage files: targeted add for known files, full add for fallback.
+        if file_paths:
+            # Resolve relative paths (GIT_WORK_TREE is working_dir).
+            norm_dir = _normalize_path(working_dir)
+            rel_paths: List[str] = []
+            for fp in file_paths:
+                if fp is None:
+                    continue
+                abs_fp = _normalize_path(fp)
+                try:
+                    rel = str(abs_fp.relative_to(norm_dir))
+                except ValueError:
+                    # File outside work tree — skip.
+                    continue
+                rel_paths.append(rel)
+            if not rel_paths:
+                logger.debug("Checkpoint skipped: no valid file paths")
+                return False
+            ok, _, err = _run_git(
+                ["add", "--"] + rel_paths, store, working_dir,
+                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
+            )
+        else:
+            ok, _, err = _run_git(
+                ["add", "-A"], store, working_dir,
+                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
+            )
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
             return False
@@ -1046,12 +1117,11 @@ class CheckpointManager:
     def _prune(self, store: Path, working_dir: str, ref: str) -> None:
         """Keep only the last ``max_snapshots`` commits on the per-project ref.
 
-        v1's ``_prune`` was documented as a no-op (``git``'s pack mechanism
-        was supposed to handle it, but only the log view was limited — loose
-        objects accumulated forever).  v2 actually rewrites the ref to drop
-        commits older than ``max_snapshots`` and then runs ``git gc`` on the
-        store so unreachable objects are reclaimed.
+        When ``max_snapshots`` is 0, pruning is disabled — an unlimited
+        number of snapshots is retained.
         """
+        if self.max_snapshots <= 0:
+            return
         ok, stdout, _ = _run_git(
             ["rev-list", "--count", ref], store, working_dir,
             allowed_returncodes={128},
