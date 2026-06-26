@@ -8,11 +8,13 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
 from hermes_constants import get_hermes_home
+from hermes_cli._subprocess_compat import windows_hide_flags
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 # rich and prompt_toolkit are imported lazily (inside the functions that use
@@ -163,6 +165,7 @@ def _git_stdout(args: list[str], *, cwd: Path, timeout: int = 5) -> Optional[str
             text=True,
             timeout=timeout,
             cwd=str(cwd),
+            creationflags=windows_hide_flags(),
         )
     except Exception:
         return None
@@ -181,6 +184,7 @@ def _check_via_rev(local_rev: str) -> Optional[int]:
         result = subprocess.run(
             ["git", "ls-remote", _UPSTREAM_REPO_URL, "refs/heads/main"],
             capture_output=True, text=True, timeout=10,
+            creationflags=windows_hide_flags(),
         )
     except Exception:
         return None
@@ -219,6 +223,7 @@ def _check_via_local_git(repo_dir: Path) -> Optional[int]:
             fetch_args,
             capture_output=True, timeout=10,
             cwd=str(repo_dir),
+            creationflags=windows_hide_flags(),
         )
     except Exception:
         pass  # Offline or timeout — use stale refs, that's fine
@@ -241,6 +246,7 @@ def _check_via_local_git(repo_dir: Path) -> Optional[int]:
             ["git", "rev-list", "--count", "HEAD..origin/main"],
             capture_output=True, text=True, timeout=5,
             cwd=str(repo_dir),
+            creationflags=windows_hide_flags(),
         )
         if result.returncode == 0:
             return int(result.stdout.strip())
@@ -390,6 +396,7 @@ def _git_short_hash(repo_dir: Path, rev: str) -> Optional[str]:
             text=True,
             timeout=5,
             cwd=str(repo_dir),
+            creationflags=windows_hide_flags(),
         )
     except Exception:
         return None
@@ -446,6 +453,7 @@ def get_git_banner_state(repo_dir: Optional[Path] = None) -> Optional[dict]:
             text=True,
             timeout=5,
             cwd=str(repo_dir),
+            creationflags=windows_hide_flags(),
         )
         if result.returncode == 0:
             ahead = int((result.stdout or "0").strip() or "0")
@@ -482,6 +490,7 @@ def get_latest_release_tag(repo_dir: Optional[Path] = None) -> Optional[tuple]:
             text=True,
             timeout=3,
             cwd=str(repo_dir),
+            creationflags=windows_hide_flags(),
         )
     except Exception:
         _latest_release_cache = ()

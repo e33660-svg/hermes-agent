@@ -19,6 +19,7 @@ import os
 import platform
 import shutil
 import subprocess
+from hermes_cli._subprocess_compat import windows_hide_flags
 import sys
 from pathlib import Path
 
@@ -152,6 +153,7 @@ def ensure_dependency(
     result = subprocess.run(
         cmd,
         env=run_env,
+        creationflags=windows_hide_flags(),
     )
     if result.returncode != 0:
         return False

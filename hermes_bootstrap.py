@@ -189,6 +189,42 @@ def activate_durable_lazy_target() -> None:
 # import side effect does the right thing.
 apply_windows_utf8_bootstrap()
 
+
+def _apply_windows_no_flash_patch() -> None:
+    """Suppress console-window flash for all ``subprocess.Popen`` calls on Windows.
+
+    On Windows, every ``subprocess.Popen`` of a console application (git,
+    bash, npm, node, …) briefly spawns a visible cmd.exe window unless
+    ``CREATE_NO_WINDOW`` (0x08000000) is passed as a creation flag.  Hermes
+    has hundreds of subprocess call-sites and new ones land with every PR —
+    patching each one individually is a losing battle.
+
+    This function monkey-patches ``subprocess.Popen.__init__`` so that
+    ``CREATE_NO_WINDOW`` is injected automatically when:
+
+    1. We're on Windows.
+    2. The caller did NOT pass ``creationflags`` (so explicit flags like
+       ``DETACHED_PROCESS`` or ``CREATE_NEW_PROCESS_GROUP`` are preserved).
+
+    No-op on POSIX.  Safe to call multiple times (idempotent).
+    """
+    if not _IS_WINDOWS:
+        return
+    import subprocess as _sp
+
+    _CREATE_NO_WINDOW = 0x08000000
+    _real_popen_init = _sp.Popen.__init__
+
+    def _patched_popen_init(self, *args, **kwargs):
+        if "creationflags" not in kwargs:
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+        return _real_popen_init(self, *args, **kwargs)
+
+    _sp.Popen.__init__ = _patched_popen_init  # type: ignore[assignment]
+
+
+_apply_windows_no_flash_patch()
+
 # Activate the durable lazy-install target (immutable Docker images) so
 # packages installed into the data volume on a previous run are importable
 # this run, before any backend module imports its SDK. No-op when unset.

@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+from hermes_cli._subprocess_compat import windows_hide_flags
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -1586,6 +1587,7 @@ class SlashCommandCompleter(Completer):
                 proc = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=2,
                     cwd=cwd, encoding="utf-8", errors="replace",
+                    creationflags=windows_hide_flags(),
                 )
                 if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
                     raw = proc.stdout.strip().split("\n")
